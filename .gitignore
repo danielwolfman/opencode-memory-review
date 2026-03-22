@@ -1,0 +1,14 @@
+__pycache__/
+.pytest_cache/
+*.pyc
+*.pyo
+*.log
+
+# Local review state
+state.db
+*.db
+
+# Local editor and OS noise
+.DS_Store
+.idea/
+.vscode/
