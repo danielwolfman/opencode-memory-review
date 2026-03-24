@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from tkinter import BOTH, END, LEFT, RIGHT, TOP, Button, Frame, Label, StringVar, Tk, X, messagebox
+from tkinter import BOTH, END, LEFT, RIGHT, TOP, Button, Frame, Label, StringVar, TclError, Tk, X, messagebox
 from tkinter.scrolledtext import ScrolledText
 
 
@@ -44,6 +44,8 @@ DEFAULT_CRON = "0 14 * * *"
 DEFAULT_PROCESS_LIMIT = 5
 DEFAULT_TIME_BUDGET_SECONDS = 180
 DEFAULT_MODEL_TIMEOUT_SECONDS = 90
+DEFAULT_REVIEW_RETRY_ATTEMPTS = 12
+DEFAULT_REVIEW_RETRY_INTERVAL_SECONDS = 300
 KEYS = (
     "agents.md",
     " skill",
@@ -421,6 +423,103 @@ def skill_list() -> list[tuple[str, str]]:
             desc = hit.group(1).strip()
         out.append((name, desc))
     return out
+
+
+def refresh_desktop_env() -> bool:
+    names = ("plasmashell", "startplasma", "kwin_wayland", "kwin_x11", "gnome-shell", "xfce4-session")
+    for name in names:
+        proc = subprocess.run(["pgrep", "-n", name], capture_output=True, text=True, check=False)
+        pid = proc.stdout.strip()
+        if not pid:
+            continue
+        env_file = Path(f"/proc/{pid}/environ")
+        if not env_file.exists():
+            continue
+        try:
+            data = env_file.read_bytes().split(b"\0")
+        except OSError:
+            continue
+        found = False
+        for item in data:
+            if item.startswith(b"DISPLAY="):
+                os.environ["DISPLAY"] = item.decode().split("=", 1)[1]
+                found = True
+            elif item.startswith(b"DBUS_SESSION_BUS_ADDRESS="):
+                os.environ["DBUS_SESSION_BUS_ADDRESS"] = item.decode().split("=", 1)[1]
+            elif item.startswith(b"XDG_RUNTIME_DIR="):
+                os.environ["XDG_RUNTIME_DIR"] = item.decode().split("=", 1)[1]
+            elif item.startswith(b"XAUTHORITY="):
+                os.environ["XAUTHORITY"] = item.decode().split("=", 1)[1]
+            elif item.startswith(b"WAYLAND_DISPLAY="):
+                os.environ["WAYLAND_DISPLAY"] = item.decode().split("=", 1)[1]
+        if found:
+            return True
+    return False
+
+
+def review_running() -> bool:
+    proc = subprocess.run(
+        ["pgrep", "-f", f"python3 {re.escape(str(SCRIPT))} review($| )"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return bool(proc.stdout.strip())
+
+
+def review_retry_running() -> bool:
+    proc = subprocess.run(
+        ["pgrep", "-f", f"python3 {re.escape(str(SCRIPT))} review-retry($| )"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return bool(proc.stdout.strip())
+
+
+def display_ready() -> tuple[bool, str]:
+    refresh_desktop_env()
+    try:
+        root = Tk()
+        root.withdraw()
+        root.destroy()
+        return True, ""
+    except TclError as err:
+        return False, str(err)
+
+
+def launch_review_background() -> bool:
+    if review_running():
+        return True
+    ok, _ = display_ready()
+    if not ok:
+        return False
+    subprocess.Popen(
+        [sys.executable, str(SCRIPT), "review"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    return True
+
+
+def schedule_review_retry() -> None:
+    if review_running() or review_retry_running():
+        return
+    subprocess.Popen(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "review-retry",
+            "--attempts",
+            str(DEFAULT_REVIEW_RETRY_ATTEMPTS),
+            "--interval-seconds",
+            str(DEFAULT_REVIEW_RETRY_INTERVAL_SECONDS),
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
 
 
 def read(path: Path) -> str:
@@ -910,6 +1009,13 @@ def apply(db: sqlite3.Connection, item: Item) -> bool:
     return True
 
 
+def trigger_review_if_possible(has_pending: bool) -> None:
+    if not has_pending:
+        return
+    if not launch_review_background():
+        schedule_review_retry()
+
+
 def scan(
     notify_user: bool = True,
     limit: int | None = None,
@@ -922,8 +1028,7 @@ def scan(
     started = time.monotonic()
     with state() as mem, opdb() as src:
         if notify_user and pending(mem):
-            review()
-            return 0
+            trigger_review_if_possible(True)
         items = recent(sessions(src), hours)
         if limit is not None:
             items = items[:limit]
@@ -968,12 +1073,12 @@ def scan(
             save_seen(mem, ses, digest, last, "scanned", note)
             new += added
             if notify_user and pending(mem):
-                break
+                trigger_review_if_possible(True)
             if process_limit and analyzed >= process_limit:
                 break
         total = len(pending(mem))
     if notify_user and total:
-        review()
+        trigger_review_if_possible(True)
     return new
 
 
@@ -996,6 +1101,7 @@ def draw_patch(text: ScrolledText, patch: str) -> None:
 
 def review() -> int:
     ensure()
+    refresh_desktop_env()
     with state() as db:
         if not pending(db):
             print("No pending insights.")
@@ -1104,9 +1210,23 @@ def review() -> int:
     return 0
 
 
+def review_retry(attempts: int, interval_seconds: int) -> int:
+    ensure()
+    for attempt in range(max(attempts, 1)):
+        with state() as db:
+            has_pending = bool(pending(db))
+        if not has_pending or review_running():
+            return 0
+        if launch_review_background():
+            return 0
+        if attempt < attempts - 1:
+            time.sleep(max(interval_seconds, 1))
+    return 0
+
+
 def install(spec: str) -> None:
     ensure()
-    lines = ["#!/usr/bin/env bash", "set -euo pipefail"]
+    lines = ["# Generated by opencode-memory-review"]
     for key in ("DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "XAUTHORITY"):
         val = os.environ.get(key)
         if val:
@@ -1154,6 +1274,9 @@ def parser() -> argparse.ArgumentParser:
     scan_p.add_argument("--time-budget-seconds", type=int, default=DEFAULT_TIME_BUDGET_SECONDS, help="maximum scan runtime per run before yielding; use 0 for no limit")
 
     sub.add_parser("review", help="review pending insights")
+    retry_p = sub.add_parser("review-retry", help="retry opening the review window later")
+    retry_p.add_argument("--attempts", type=int, default=DEFAULT_REVIEW_RETRY_ATTEMPTS)
+    retry_p.add_argument("--interval-seconds", type=int, default=DEFAULT_REVIEW_RETRY_INTERVAL_SECONDS)
 
     ins = sub.add_parser("install-cron", help="install the local cron entry")
     ins.add_argument("--spec", default=DEFAULT_CRON, help="cron schedule")
@@ -1184,6 +1307,8 @@ def main(argv: list[str]) -> int:
         return 0
     if args.cmd == "review":
         return review()
+    if args.cmd == "review-retry":
+        return review_retry(args.attempts, args.interval_seconds)
     if args.cmd == "install-cron":
         install(args.spec)
         print(f"Installed cron entry with schedule: {args.spec}")
